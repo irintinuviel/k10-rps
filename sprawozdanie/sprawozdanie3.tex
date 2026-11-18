@@ -33,8 +33,8 @@
 
 \title{Agent ESP-Claw na UNIHIKER K10\\[6pt]
        \large Kamień--papier--nożyce z~modelem językowym w~chmurze: część projektu z~zewnętrznym API}
-\author{Jan Bassa \and Magdalena Dzik}   % TODO: dopisz nazwę przedmiotu i prowadzącego
-\date{listopad 2026}
+\author{Jan Bassa \and Magdalena Dzik}
+\date{Prowadzący: mgr Jan Baumgart\\[6pt] listopad 2026}   % TODO: dopisz nazwę przedmiotu
 
 \begin{document}
 \maketitle
@@ -47,8 +47,8 @@ co zrobić, decyduje model językowy w~chmurze, wywoływany przez API. Do agenta
 gry w~kamień--papier--nożyce. Płytka odlicza, robi zdjęcie dłoni i~losuje własny ruch, model w~chmurze
 rozpoznaje gest na zdjęciu, a~płytka pokazuje wynik. Runda przeszła w~całości przez agenta w~34\,s
 i~wymagała sześciu zapytań do API; ponad połowa tego czasu to czekanie na kolejne decyzje modelu.
-Proste pytanie do agenta wraca po 3,6\,s. Trafności rozpoznawania gestu przez model w~chmurze
-jeszcze nie zmierzono.
+Proste pytanie do agenta wraca po 3,6\,s. Z~agentem można też rozmawiać przez komunikator Telegram,
+czyli grać z~telefonu. Trafności rozpoznawania gestu przez model w~chmurze jeszcze nie zmierzono.
 \end{abstract}
 
 \section{Cel i zakres}
@@ -59,7 +59,8 @@ oczami, ekranem i~głośnikiem, a~„myślenie” odbywa się w~usłudze dostęp
   \item wgranie i~skonfigurowanie ESP-Claw na K10,
   \item sprawdzenie, że agent odpowiada i~potrafi używać narzędzi płytki,
   \item dopisanie gry w~kamień--papier--nożyce jako umiejętności agenta,
-  \item pomiar czasu odpowiedzi i~przebiegu jednej rundy.
+  \item pomiar czasu odpowiedzi i~przebiegu jednej rundy,
+  \item podłączenie komunikatora Telegram, żeby grać z~telefonu.
 \end{enumerate}
 
 ESP-Claw \cite{espclaw} działa tak: wiadomość z~czatu trafia do agenta na płytce, agent wysyła rozmowę
@@ -78,7 +79,7 @@ modelu i~pętla się powtarza, aż model napisze odpowiedź.
 Płytka & UNIHIKER K10: ESP32-S3, 8\,MB PSRAM, 16\,MB pamięci flash, kamera, ekran $240\times320$, mikrofony, głośnik, Wi-Fi 2,4\,GHz \\
 Oprogramowanie płytki & ESP-Claw, aplikacja \kod{edge\_agent} 0.1.0 dla płytki \kod{dfrobot\_k10} (zbudowana 11.11.2026, ESP-IDF 5.5); zastępuje szkice Arduino z~poprzednich części \\
 Model językowy & Claude API firmy Anthropic \cite{claudeapi}, model \kod{claude-opus-5-5} \\
-Rozmowa z~agentem & czat na stronie WWW serwowanej przez płytkę w~sieci lokalnej oraz konsola przez USB \\
+Rozmowa z~agentem & czat na stronie WWW serwowanej przez płytkę w~sieci lokalnej, bot w~komunikatorze Telegram oraz konsola przez USB \\
 Własny kod & umiejętność \kod{rock\_paper\_scissors}: opis kroków dla agenta (\kod{SKILL.md}) i~skrypt Lua \kod{rps\_round.lua} \\
 \bottomrule
 \end{tabular}
@@ -144,6 +145,17 @@ Rozpoznanie gestu to osobny rodzaj zapytania. Narzędzie \kod{inspect\_image} wy
 zdjęcie z~pliku na płytce (JPEG $640\times480$, około 12\,KB) razem z~krótkim pytaniem i~zwraca agentowi
 odpowiedź tekstową. Model w~chmurze pełni więc tu rolę, którą w~części wizyjnej pełni sieć działająca na płytce.
 
+\subsection{Telegram}
+\label{sec:telegram}
+
+Drugim zewnętrznym API jest Telegram Bot API \cite{telegram}. Bota zakłada się w~Telegramie u~konta
+@BotFather, które wydaje jego token; token wpisuje się na stronie ustawień płytki. Płytka sama odpytuje
+serwery Telegrama o~nowe wiadomości przez HTTPS, więc nie potrzebuje publicznego adresu i~działa za
+domowym routerem. Wiadomość z~Telegrama trafia do agenta tak samo jak z~czatu WWW, a~odpowiedź wraca do
+tej samej rozmowy. W~trakcie pracy agent wysyła tam też krótkie komunikaty o~każdym wywoływanym
+narzędziu (rys.~\ref{rys:telegram}). Grać można więc z~telefonu z~dowolnego miejsca, o~ile płytka jest
+w~sieci.
+
 \subsection{Koszt}
 
 API jest płatne od liczby przetworzonych tokenów. Kosztu nie odczytano z~rachunku, można go tylko
@@ -183,7 +195,7 @@ wyłączenie płytki.
   \def\xu{0}
   \def\xk{5.2}
   \def\xa{12.6}
-  \node[glowa] (u) at (\xu,0) {Gracz\\(czat w~przeglądarce)};
+  \node[glowa] (u) at (\xu,0) {Gracz\\(czat WWW lub Telegram)};
   \node[glowa] (k) at (\xk,0) {K10:\\agent ESP-Claw};
   \node[glowa] (a) at (\xa,0) {API modelu\\(chmura)};
   \foreach \x in {\xu,\xk,\xa} \draw[black!35] (\x,-0.52) -- (\x,-10.25);
@@ -290,6 +302,22 @@ W~tej rundzie nikt nie pokazał dłoni do kamery. Model odpowiedział \emph{none
 „brak dłoni”, a~agent napisał, że runda się nie liczy. Przebieg był więc poprawny, ale nie mówi nic
 o~trafności rozpoznawania gestów.
 
+\subsection{Rundy przez Telegram}
+
+Później rozegrano dwie rundy przez Telegram (rys.~\ref{rys:telegram}). W~pierwszej przed kamerą znów
+nie było wyraźnej dłoni i~runda się nie liczyła. W~drugiej, po wiadomości „again”, agent nie wczytywał
+już umiejętności, więc wystarczyły trzy wywołania narzędzi zamiast czterech. Model odpowiedział
+\emph{paper}, płytka miała kamień i~punkt dostał gracz. Telegram pokazuje czas wiadomości z~dokładnością
+do minuty, dlatego tych rund nie zmierzono.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.44\textwidth]{telegram_runda}
+\caption{Dwie rundy rozegrane przez Telegram. Komunikaty „Snap” to bieżące informacje agenta
+o~wywoływanych narzędziach; „Round” oznacza w~nich kolejny krok agenta, a~nie rundę gry.}
+\label{rys:telegram}
+\end{figure}
+
 \subsection{Pamięć}
 \label{sec:pamiec}
 
@@ -347,6 +375,10 @@ produkcyjnych, i~widać to w~kilku miejscach:
         może odczytać z~niej ustawienia razem z~kluczem API;
   \item pliki można wgrywać na płytkę przez sieć lokalną bez logowania (tak zainstalowano umiejętność);
   \item klucz API jest zapisany w~pamięci flash płytki, więc nie należy oddawać płytki z~wpisanym kluczem;
+  \item bot w~Telegramie odpowiada każdemu, kto go znajdzie: ESP-Claw nie ma ustawienia, które ograniczałoby
+        rozmowę do wybranych użytkowników, więc obca osoba mogłaby zużywać płatne API i~robić zdjęcia
+        kamerą płytki. Do czasu dodania reguły odrzucającej wiadomości z~innych rozmów nazwa bota
+        powinna być trudna do odgadnięcia;
   \item każda runda wysyła zdjęcie z~kamery do dostawcy modelu. Skrypt usuwa kopię z~płytki po rundzie,
         ale zdjęcie opuszcza urządzenie, inaczej niż w~części wizyjnej.
 \end{itemize}
@@ -368,20 +400,21 @@ Płytkę należy więc podłączać tylko do zaufanej sieci.
 \end{enumerate}
 
 \paragraph{Ograniczenia.}
-Nie zmierzono, jak dobrze model w~chmurze rozpoznaje gesty: w~jedynej pełnej rundzie przed kamerą nie
-było dłoni. Czasy pochodzą z~pojedynczych przebiegów, a~koszt jest szacunkiem. Model gestów z~części
+Nie zmierzono, jak dobrze model w~chmurze rozpoznaje gesty: z~dłonią przed kamerą rozegrano dotąd
+jedną rundę. Czasy pochodzą z~pojedynczych przebiegów, a~koszt jest szacunkiem. Model gestów z~części
 wizyjnej nie jest tu używany; włączenie go do ESP-Claw wymagałoby zbudowania własnej wersji oprogramowania.
 
 \paragraph{Dalsze kroki.}
 Przepuszczenie przez model w~chmurze tych samych zdjęć testowych co w~części wizyjnej, żeby porównać
-trafność obu podejść; skrócenie rundy przez mniejszy, szybszy model albo mniej kroków; podłączenie
-komunikatora Telegram, żeby grać z~telefonu spoza sieci domowej, razem z~ograniczeniem, kto może pisać do agenta.
+trafność obu podejść; skrócenie rundy przez mniejszy, szybszy model albo mniej kroków; ograniczenie
+bota w~Telegramie do rozmowy z~graczem.
 
 \begin{thebibliography}{9}\small
 \setlength{\itemsep}{2pt}
 \bibitem{espclaw} Espressif Systems, \emph{ESP-Claw: AI Agent Framework for IoT Devices} (Apache-2.0),
   \url{https://github.com/espressif/esp-claw}, dokumentacja: \url{https://esp-claw.com/en/tutorial/}.
 \bibitem{claudeapi} Anthropic, \emph{Claude API}, dokumentacja: \url{https://platform.claude.com/docs}.
+\bibitem{telegram} Telegram, \emph{Telegram Bot API}, \url{https://core.telegram.org/bots/api}.
 \bibitem{lua} R. Ierusalimschy, L. H. de Figueiredo, W. Celes, \emph{Lua 5.4 Reference Manual},
   \url{https://www.lua.org/manual/5.4/}.
 \end{thebibliography}

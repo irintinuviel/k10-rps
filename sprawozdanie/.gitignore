@@ -1,0 +1,7 @@
+# pliki pomocnicze LaTeX-a (latexmk -pdf)
+*.aux
+*.log
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz

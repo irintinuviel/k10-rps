@@ -1,0 +1,389 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{polski}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{rys/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\emergencystretch=2em
+
+% kolory kategorii na rysunku (sprawdzone pod kątem rozróżnialności przy zaburzeniach widzenia barw)
+\definecolor{seriaA}{HTML}{2A78D6}
+\definecolor{seriaB}{HTML}{EB6834}
+\definecolor{seriaC}{HTML}{1BAF7A}
+
+\newcommand{\kod}[1]{\texttt{#1}}
+
+\title{Agent ESP-Claw na UNIHIKER K10\\[6pt]
+       \large Kamień--papier--nożyce z~modelem językowym w~chmurze: część projektu z~zewnętrznym API}
+\author{Jan Bassa \and Magdalena Dzik}   % TODO: dopisz nazwę przedmiotu i prowadzącego
+\date{listopad 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Trzecia część projektu korzysta z~zewnętrznego API. Na płytce UNIHIKER K10 uruchomiono ESP-Claw, otwarte
+oprogramowanie firmy Espressif, które robi z~płytki agenta: rozmawia się z~nim zwykłym językiem, a~o~tym,
+co zrobić, decyduje model językowy w~chmurze, wywoływany przez API. Do agenta dopisano umiejętność
+gry w~kamień--papier--nożyce. Płytka odlicza, robi zdjęcie dłoni i~losuje własny ruch, model w~chmurze
+rozpoznaje gest na zdjęciu, a~płytka pokazuje wynik. Runda przeszła w~całości przez agenta w~34\,s
+i~wymagała sześciu zapytań do API; ponad połowa tego czasu to czekanie na kolejne decyzje modelu.
+Proste pytanie do agenta wraca po 3,6\,s. Trafności rozpoznawania gestu przez model w~chmurze
+jeszcze nie zmierzono.
+\end{abstract}
+
+\section{Cel i zakres}
+
+Części wizyjna i~dźwiękowa projektu działają w~całości na płytce. Ta część robi odwrotnie: płytka jest
+oczami, ekranem i~głośnikiem, a~„myślenie” odbywa się w~usłudze dostępnej przez API. Zakres pracy:
+\begin{enumerate}
+  \item wgranie i~skonfigurowanie ESP-Claw na K10,
+  \item sprawdzenie, że agent odpowiada i~potrafi używać narzędzi płytki,
+  \item dopisanie gry w~kamień--papier--nożyce jako umiejętności agenta,
+  \item pomiar czasu odpowiedzi i~przebiegu jednej rundy.
+\end{enumerate}
+
+ESP-Claw \cite{espclaw} działa tak: wiadomość z~czatu trafia do agenta na płytce, agent wysyła rozmowę
+razem z~opisem swoich \emph{narzędzi} do modelu językowego, a~model odpowiada tekstem albo poleceniem
+użycia narzędzia. Narzędziem może być odczyt zegara, zapis pliku, wysłanie wiadomości albo uruchomienie
+skryptu w~języku Lua \cite{lua}, który steruje kamerą, ekranem i~głośnikiem. Wynik narzędzia wraca do
+modelu i~pętla się powtarza, aż model napisze odpowiedź.
+
+\section{Sprzęt i oprogramowanie}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lL{12.2cm}@{}}
+\toprule
+Płytka & UNIHIKER K10: ESP32-S3, 8\,MB PSRAM, 16\,MB pamięci flash, kamera, ekran $240\times320$, mikrofony, głośnik, Wi-Fi 2,4\,GHz \\
+Oprogramowanie płytki & ESP-Claw, aplikacja \kod{edge\_agent} 0.1.0 dla płytki \kod{dfrobot\_k10} (zbudowana 11.11.2026, ESP-IDF 5.5); zastępuje szkice Arduino z~poprzednich części \\
+Model językowy & Claude API firmy Anthropic \cite{claudeapi}, model \kod{claude-opus-5-5} \\
+Rozmowa z~agentem & czat na stronie WWW serwowanej przez płytkę w~sieci lokalnej oraz konsola przez USB \\
+Własny kod & umiejętność \kod{rock\_paper\_scissors}: opis kroków dla agenta (\kod{SKILL.md}) i~skrypt Lua \kod{rps\_round.lua} \\
+\bottomrule
+\end{tabular}
+\caption{Użyty sprzęt i oprogramowanie.}
+\end{table}
+
+\section{ESP-Claw na K10}
+
+\subsection{Wgranie}
+
+Espressif publikuje gotowe oprogramowanie dla tej płytki, więc nie trzeba było go budować. Pobrano pliki,
+z~których korzysta instalator w~przeglądarce, i~wgrano je programem \kod{esptool} przez USB: program
+rozruchowy, tablicę partycji, aplikację (3,8\,MB) oraz dwa obrazy systemu plików FAT (tylko do odczytu
+z~wbudowanymi umiejętnościami i~skryptami, 2,6\,MB, oraz zapisywalny, 3\,MB). Kopię całej
+pamięci flash zrobiono na początku projektu, a~powrót do szkiców Arduino wymaga tylko ponownego ich wgrania.
+
+Po starcie płytka zgłasza w~konsoli kamerę ($640\times480$, RGB565), ekran, wyjście i~wejście dźwięku
+(16\,kHz). Wbudowany test kamery przeszedł poprawnie.
+
+\subsection{Konfiguracja}
+
+Płytka po pierwszym uruchomieniu otwiera własną sieć Wi-Fi ze stroną ustawień. Wpisuje się tam sieć
+domową, dostawcę modelu, klucz API i~nazwę modelu. Klucz i~hasła zostają w~pamięci płytki; nie ma ich
+w~kodzie ani w~repozytorium. Po połączeniu z~siecią domową strona ustawień i~czat są dostępne pod adresem
+płytki w~sieci lokalnej.
+
+\subsection{Co agent ma do dyspozycji}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}L{5.4cm}L{10.6cm}@{}}
+\toprule
+Element & Stan na płytce \\
+\midrule
+Narzędzia (\emph{capabilities}) & 75, w~21 grupach: pliki, skrypty Lua, harmonogram, pamięć, wyszukiwarka, zapytania HTTP, komunikatory, analiza obrazu \\
+Umiejętności (\emph{skills}) & 22 wbudowane i~jedna własna; umiejętność to instrukcja dla modelu, wczytywana dopiero wtedy, gdy jest potrzebna \\
+Moduły Lua & 28, m.in.\ kamera, obraz, ekran, dźwięk, pamięć masowa \\
+Reguły zdarzeń & 8; kierują wiadomości z~czatu do agenta i~jego odpowiedzi z~powrotem \\
+\bottomrule
+\end{tabular}
+\caption{Zawartość agenta po uruchomieniu, odczytana z~konsoli płytki.}
+\label{tab:agent}
+\end{table}
+
+\section{Zewnętrzne API}
+
+\subsection{Zapytania agenta}
+
+Agent rozmawia z~modelem przez Claude API \cite{claudeapi}: wysyła metodą POST dokument JSON na adres
+\kod{https://api.anthropic.com/v1/messages}, z~kluczem w~nagłówku. Zapytanie zawiera nazwę modelu, limit
+długości odpowiedzi (domyślnie 8192 tokeny), tekst systemowy, dotychczasową rozmowę i~listę narzędzi z~opisem ich
+argumentów. Odpowiedź to albo tekst, albo blok \kod{tool\_use} z~nazwą narzędzia i~argumentami. W~tym
+drugim przypadku płytka wykonuje narzędzie, dopisuje wynik do rozmowy i~wysyła kolejne zapytanie.
+
+Każde zapytanie niesie ten sam stały ładunek: tekst systemowy (profil, pamięć i~spis umiejętności,
+razem około 5,9~tys. znaków) oraz opis narzędzi (13,3~tys. znaków). To około 19~tys. znaków, zanim dojdzie
+sama rozmowa. Limit czasu jednego zapytania wynosi domyślnie 120\,s.
+
+\subsection{Zapytanie z~obrazem}
+
+Rozpoznanie gestu to osobny rodzaj zapytania. Narzędzie \kod{inspect\_image} wysyła do tego samego API
+zdjęcie z~pliku na płytce (JPEG $640\times480$, około 12\,KB) razem z~krótkim pytaniem i~zwraca agentowi
+odpowiedź tekstową. Model w~chmurze pełni więc tu rolę, którą w~części wizyjnej pełni sieć działająca na płytce.
+
+\subsection{Koszt}
+
+API jest płatne od liczby przetworzonych tokenów. Kosztu nie odczytano z~rachunku, można go tylko
+oszacować: 19~tys. znaków to około 5--6~tys. tokenów na wejściu każdego zapytania, a~runda gry to pięć
+takich zapytań i~jedno z~obrazem. Przy cenie wybranego modelu (4~USD za milion tokenów wejściowych
+i~20~USD za milion wyjściowych w~listopadzie 2026) daje to kilkanaście centów za rundę i~około dwóch centów
+za proste pytanie.
+
+\section{Gra jako umiejętność agenta}
+
+\subsection{Przebieg rundy}
+
+Umiejętność \kod{rock\_paper\_scissors} składa się z~instrukcji dla modelu i~jednego skryptu Lua.
+Instrukcja każe wykonać dokładnie trzy kroki w~ustalonej kolejności (rys.~\ref{rys:runda}):
+\begin{enumerate}
+  \item \textbf{zdjęcie}: skrypt losuje ruch płytki i~zapisuje go do pliku, pokazuje na ekranie podgląd
+        z~kamery z~odliczaniem 3--2--1, sygnalizuje je dźwiękiem i~zapisuje jedno zdjęcie;
+  \item \textbf{rozpoznanie}: agent wywołuje \kod{inspect\_image} ze stałym pytaniem; model ma odpowiedzieć
+        jednym słowem: \emph{rock}, \emph{paper}, \emph{scissors} albo \emph{none};
+  \item \textbf{wynik}: skrypt dostaje to słowo, porównuje je z~zapisanym ruchem płytki, pokazuje oba ruchy,
+        zwycięzcę i~stan punktów, odtwarza krótką melodię i~usuwa zdjęcie.
+\end{enumerate}
+Na koniec agent opisuje wynik w~czacie jednym lub dwoma zdaniami.
+
+Ruch płytki powstaje przed zrobieniem zdjęcia i~model go nie zna aż do kroku trzeciego, więc ani płytka,
+ani model nie mogą dopasować ruchu do gestu gracza. Punkty są przechowywane w~pliku i~przetrwają
+wyłączenie płytki.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[>={Stealth[length=5pt]}, font=\footnotesize,
+    glowa/.style={draw=black!55, rounded corners=2pt, align=center, minimum height=0.95cm,
+                  text width=3.1cm, inner sep=3pt, fill=white},
+    akcja/.style={draw=black!35, fill=black!6, rounded corners=2pt, align=center,
+                  text width=6.6cm, inner sep=3pt, font=\scriptsize},
+    opis/.style={font=\scriptsize, inner sep=1.5pt}]
+  \def\xu{0}
+  \def\xk{5.2}
+  \def\xa{12.6}
+  \node[glowa] (u) at (\xu,0) {Gracz\\(czat w~przeglądarce)};
+  \node[glowa] (k) at (\xk,0) {K10:\\agent ESP-Claw};
+  \node[glowa] (a) at (\xa,0) {API modelu\\(chmura)};
+  \foreach \x in {\xu,\xk,\xa} \draw[black!35] (\x,-0.52) -- (\x,-10.25);
+  \draw[->] (\xu,-1.15) -- node[opis, above] {„zagrajmy w~kamień--papier--nożyce”} (\xk,-1.15);
+  \draw[<->] (\xk,-2.0) -- node[opis, above] {1. decyzja modelu: wczytaj umiejętność (3,3\,s)} (\xa,-2.0);
+  \draw[<->] (\xk,-2.85) -- node[opis, above] {2. decyzja: uruchom skrypt, krok „zdjęcie” (3,9\,s)} (\xa,-2.85);
+  \node[akcja] at (\xk,-3.75) {skrypt: tajny ruch płytki,\\odliczanie z~podglądem, zdjęcie (5,4\,s)};
+  \draw[<->] (\xk,-4.85) -- node[opis, above] {3. decyzja: obejrzyj zdjęcie (3,6\,s)} (\xa,-4.85);
+  \draw[<->] (\xk,-5.7) -- node[opis, above] {4. zdjęcie i~pytanie; odpowiedź: jedno słowo (5,7\,s)} (\xa,-5.7);
+  \draw[<->] (\xk,-6.55) -- node[opis, above] {5. decyzja: uruchom skrypt, krok „wynik” (3,7\,s)} (\xa,-6.55);
+  \node[akcja] at (\xk,-7.45) {skrypt: wynik na ekranie,\\melodia, zapis punktów (5,2\,s)};
+  \draw[<->] (\xk,-8.55) -- node[opis, above] {6. model pisze odpowiedź dla gracza (3,5\,s)} (\xa,-8.55);
+  \draw[->] (\xk,-9.5) -- node[opis, above] {wynik rundy w~jednym zdaniu} (\xu,-9.5);
+\end{tikzpicture}
+\caption{Jedna runda gry. Strzałki w~obie strony to zapytanie do API i~odpowiedź; czasy pochodzą
+z~rundy opisanej w~rozdz.~\ref{sec:pomiary}.}
+\label{rys:runda}
+\end{figure}
+
+\subsection{Skrypt}
+
+Skrypt ma około 230 wierszy i~korzysta wyłącznie z~modułów wbudowanych w~ESP-Claw. Musiał się zmieścić
+w~pamięci, którą zostawia oprogramowanie agenta (rozdz.~\ref{sec:pamiec}), stąd dwie decyzje: zdjęcie
+jest zapisywane do pliku i~zwalniane z~pamięci, zanim powstanie kopia klatki do pokazania na ekranie,
+a~przed każdą klatką podglądu skrypt zwalnia nieużywaną pamięć interpretera Lua.
+
+\section{Pomiary}
+\label{sec:pomiary}
+
+Czasy odczytano ze znaczników czasu w~dzienniku płytki na konsoli USB. Każdy pomiar to pojedynczy
+przebieg, więc liczby pokazują rząd wielkości, a~nie średnią.
+
+\subsection{Czas odpowiedzi agenta}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}L{8.6cm}R{3.2cm}R{2.6cm}@{}}
+\toprule
+Zadanie & Zapytania do API & Czas \\
+\midrule
+Proste pytanie, odpowiedź tekstem & 1 & 3,6\,s \\
+Pytanie wymagające jednego narzędzia (odczyt zegara) & 2 & 5,1\,s \\
+Runda gry w~kamień--papier--nożyce & 5 i~1 z~obrazem & 34,4\,s \\
+\bottomrule
+\end{tabular}
+\caption{Czas od wysłania wiadomości do odpowiedzi agenta.}
+\label{tab:czasy}
+\end{table}
+
+\subsection{Na co schodzi czas rundy}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=0.44cm, y=1cm, font=\footnotesize]
+  % odcinki: początek, koniec, kolor
+  \foreach \od/\do/\kolor in {0/3.46/seriaA, 3.46/7.33/seriaA, 7.33/12.73/seriaC, 12.73/16.32/seriaA,
+                               16.32/21.98/seriaB, 21.98/25.68/seriaA, 25.68/30.93/seriaC, 30.93/34.41/seriaA}
+    \fill[\kolor] (\od+0.05,0) rectangle (\do-0.05,0.7);
+  % czasy odcinków
+  \foreach \srodek/\napis in {1.73/{3,5}, 5.40/{3,9}, 10.03/{5,4}, 14.53/{3,6}, 19.15/{5,7}, 23.83/{3,7}, 28.31/{5,2}, 32.67/{3,5}}
+    \node[anchor=south, font=\scriptsize] at (\srodek,0.72) {\napis};
+  % oś czasu
+  \draw[black!45] (0,-0.12) -- (34.41,-0.12);
+  \foreach \t in {0,5,...,30} {
+    \draw[black!45] (\t,-0.12) -- (\t,-0.22);
+    \node[anchor=north, font=\scriptsize] at (\t,-0.24) {\t\,s};
+  }
+  % legenda
+  \fill[seriaA] (0,-1.25) rectangle (0.9,-0.95);  \node[anchor=west] at (1.1,-1.1) {czekanie na decyzję modelu};
+  \fill[seriaB] (13.2,-1.25) rectangle (14.1,-0.95); \node[anchor=west] at (14.3,-1.1) {model ogląda zdjęcie};
+  \fill[seriaC] (24.2,-1.25) rectangle (25.1,-0.95); \node[anchor=west] at (25.3,-1.1) {skrypt na płytce};
+\end{tikzpicture}
+\caption{Przebieg rundy w~czasie; nad odcinkami czas w~sekundach. Pierwszy odcinek obejmuje też
+wczytanie umiejętności (0,2\,s).}
+\label{rys:os}
+\end{figure}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}L{9.4cm}R{2.2cm}R{2.2cm}@{}}
+\toprule
+Składnik & Czas & Udział \\
+\midrule
+Czekanie na decyzje modelu (5 zapytań) & 18,0\,s & 52\% \\
+Skrypt na płytce (odliczanie, zdjęcie, ekran wyniku) & 10,7\,s & 31\% \\
+Model ogląda zdjęcie (1 zapytanie z~obrazem) & 5,7\,s & 16\% \\
+Wczytanie umiejętności & 0,2\,s & poniżej 1\% \\
+\midrule
+Razem & 34,4\,s & \\
+\bottomrule
+\end{tabular}
+\caption{Podział czasu rundy. Czas skryptu zawiera zamierzone przerwy: 2,1\,s odliczania
+i~4\,s pokazywania wyniku.}
+\label{tab:podzial}
+\end{table}
+
+Ponad połowę rundy zajmuje czekanie, aż model zdecyduje o~kolejnym kroku, chociaż kroki są z~góry znane.
+Każda taka decyzja to osobne zapytanie trwające około 3,6\,s. Samo rozpoznanie gestu trwa 5,7\,s,
+podczas gdy model działający na płytce w~części wizyjnej potrzebuje na to 0,26\,s.
+
+W~tej rundzie nikt nie pokazał dłoni do kamery. Model odpowiedział \emph{none}, skrypt pokazał
+„brak dłoni”, a~agent napisał, że runda się nie liczy. Przebieg był więc poprawny, ale nie mówi nic
+o~trafności rozpoznawania gestów.
+
+\subsection{Pamięć}
+\label{sec:pamiec}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}L{9.6cm}R{3.4cm}@{}}
+\toprule
+Stan & Wolna pamięć PSRAM \\
+\midrule
+Agent uruchomiony, żaden skrypt nie działa & 2,97\,MB \\
+Skrypt otworzył ekran & 2,81\,MB \\
+Skrypt otworzył kamerę (dwa bufory klatek) & 1,58\,MB \\
+W~pamięci jest kopia klatki do pokazania na ekranie & 0,97\,MB \\
+W~pamięci jest zdjęcie JPEG przed zapisem do pliku & 0,66\,MB \\
+\bottomrule
+\end{tabular}
+\caption{Wolna pamięć podczas pracy skryptu. Jedna klatka $640\times480$ w~formacie RGB565 zajmuje
+614\,KB i~musi się zmieścić w~jednym kawałku.}
+\label{tab:pamiec}
+\end{table}
+
+Z~8\,MB pamięci PSRAM skryptom zostaje niespełna 3\,MB, a~z~otwartą kamerą około 1,5\,MB. Mieści się
+w~tym jedna kopia klatki, ale nie dwie różne naraz. Dodatkowo między kolejnymi klatkami podglądu
+w~wolnym obszarze zostawały drobne obiekty interpretera Lua. Największy wolny kawałek miał przed pierwszą
+klatką 1,54\,MB, przed drugą 0,93\,MB, a~przed trzecią 606\,KB, czyli mniej niż potrzebne 614\,KB.
+Trzecia klatka już się nie mieściła, chociaż łącznie wolne było nadal 1,5\,MB. Po dodaniu zwalniania pamięci przed każdą klatką największy kawałek pozostaje stały.
+
+\section{Napotkane problemy}
+
+\begin{itemize}
+  \item \textbf{Skrypt nie może sam zapytać modelu o~zdjęcie.} Pierwsza wersja robiła całą rundę w~jednym
+        skrypcie. Narzędzie \kod{inspect\_image} działa jednak tylko wtedy, gdy wywołuje je agent, a~wywołane
+        ze skryptu zwraca błąd. Dlatego runda jest podzielona na trzy kroki, a~środkowy wykonuje agent.
+        To wydłuża rundę o~kilka zapytań do API.
+  \item \textbf{Brak pamięci przy podglądzie z~kamery.} Opisany w~rozdz.~\ref{sec:pamiec}. Błąd zgłaszała
+        konwersja obrazu, a~przyczyną była kolejność zwalniania pamięci i~jej rozdrobnienie.
+  \item \textbf{Umiejętność wczytuje się tylko w~rozmowie.} Pytanie zadane z~konsoli jako jednorazowe
+        nie ma sesji i~agent nie mógł wczytać umiejętności. W~czacie i~w~zwykłej rozmowie z~konsoli działa.
+  \item \textbf{Brak przycisków.} Definicja płytki K10 w~ESP-Claw nie obejmuje jej przycisków, więc rundy
+        nie da się zacząć przyciskiem, tylko wiadomością.
+  \item \textbf{Przekroczenie czasu zapytania.} Jedna próba z~czatu skończyła się błędem przekroczenia czasu
+        zapytania do API. Zmierzony zaraz potem sygnał Wi-Fi płytki wynosił $-72$\,dBm, zginął 1~z~8
+        pakietów \kod{ping}, a~strona stanu płytki odpowiadała w~czasie od 0,01\,s do 3\,s. Słabe
+        połączenie jest prawdopodobną przyczyną, ale nie zostało to potwierdzone.
+\end{itemize}
+
+\section{Bezpieczeństwo i prywatność}
+
+Dokumentacja ESP-Claw zaznacza, że aplikacja \kod{edge\_agent} nie jest przeznaczona do zastosowań
+produkcyjnych, i~widać to w~kilku miejscach:
+\begin{itemize}
+  \item sieć Wi-Fi, którą płytka otwiera do konfiguracji, domyślnie nie ma hasła; ustawiono je ręcznie;
+  \item strona ustawień działa bez logowania i~bez szyfrowania; według dokumentacji każdy w~tej samej sieci
+        może odczytać z~niej ustawienia razem z~kluczem API;
+  \item pliki można wgrywać na płytkę przez sieć lokalną bez logowania (tak zainstalowano umiejętność);
+  \item klucz API jest zapisany w~pamięci flash płytki, więc nie należy oddawać płytki z~wpisanym kluczem;
+  \item każda runda wysyła zdjęcie z~kamery do dostawcy modelu. Skrypt usuwa kopię z~płytki po rundzie,
+        ale zdjęcie opuszcza urządzenie, inaczej niż w~części wizyjnej.
+\end{itemize}
+Płytkę należy więc podłączać tylko do zaufanej sieci.
+
+\section{Wnioski}
+
+\begin{enumerate}
+  \item Gotowy agent pozwolił dodać nowe zachowanie płytki bez pisania oprogramowania układowego:
+        wystarczyły opis kroków i~skrypt Lua, wgrane na działające urządzenie.
+  \item Ceną jest czas i~zależność od sieci. Runda trwa 34\,s, z~czego ponad połowę zajmuje czekanie
+        na decyzje modelu, a~bez Wi-Fi i~działającego API gra nie działa wcale.
+  \item Model w~chmurze i~model na płytce to dwa końce tego samego wyboru. Model na płytce odpowiada
+        w~0,26\,s, nic nie kosztuje i~nie wysyła zdjęć, ale trzeba go wytrenować i~zna tylko cztery klasy.
+        Model w~chmurze nie wymaga treningu i~rozumie polecenie zapisane zwykłym zdaniem, ale odpowiada
+        po kilku sekundach, kosztuje przy każdym użyciu i~dostaje zdjęcie gracza.
+  \item Na mikrokontrolerze ograniczeniem okazała się pamięć, a~nie moc obliczeniowa: obok agenta
+        mieści się tylko jedna kopia klatki z~kamery.
+\end{enumerate}
+
+\paragraph{Ograniczenia.}
+Nie zmierzono, jak dobrze model w~chmurze rozpoznaje gesty: w~jedynej pełnej rundzie przed kamerą nie
+było dłoni. Czasy pochodzą z~pojedynczych przebiegów, a~koszt jest szacunkiem. Model gestów z~części
+wizyjnej nie jest tu używany; włączenie go do ESP-Claw wymagałoby zbudowania własnej wersji oprogramowania.
+
+\paragraph{Dalsze kroki.}
+Przepuszczenie przez model w~chmurze tych samych zdjęć testowych co w~części wizyjnej, żeby porównać
+trafność obu podejść; skrócenie rundy przez mniejszy, szybszy model albo mniej kroków; podłączenie
+komunikatora Telegram, żeby grać z~telefonu spoza sieci domowej, razem z~ograniczeniem, kto może pisać do agenta.
+
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{2pt}
+\bibitem{espclaw} Espressif Systems, \emph{ESP-Claw: AI Agent Framework for IoT Devices} (Apache-2.0),
+  \url{https://github.com/espressif/esp-claw}, dokumentacja: \url{https://esp-claw.com/en/tutorial/}.
+\bibitem{claudeapi} Anthropic, \emph{Claude API}, dokumentacja: \url{https://platform.claude.com/docs}.
+\bibitem{lua} R. Ierusalimschy, L. H. de Figueiredo, W. Celes, \emph{Lua 5.4 Reference Manual},
+  \url{https://www.lua.org/manual/5.4/}.
+\end{thebibliography}
+
+\end{document}

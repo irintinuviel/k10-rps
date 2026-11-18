@@ -1,0 +1,470 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{polski}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{rys/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\emergencystretch=2em
+
+% kolor serii na wykresie (ten sam co w sprawozdaniu 1)
+\definecolor{seriaA}{HTML}{2A78D6}
+
+\newcommand{\pp}{\,p.p.}
+\newcommand{\kod}[1]{\texttt{#1}}
+
+\title{Snake sterowany głosem na UNIHIKER K10\\[6pt]
+       \large Rozpoznawanie słów z~mikrofonu płytki: część dźwiękowa projektu}
+\author{Jan Bassa \and Magdalena Dzik}   % TODO: dopisz nazwę przedmiotu i prowadzącego
+\date{listopad 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Celem było sterowanie grą Snake na płytce UNIHIKER K10 (ESP32-S3 z~mikrofonami) czterema słowami:
+\emph{up}, \emph{down}, \emph{left}, \emph{right}. Mała sieć splotowa (68~tys. wag, 75\,KB po kwantyzacji
+do liczb 8-bitowych) uczy się na publicznym zbiorze Speech Commands i~działa w~całości na płytce.
+Na oficjalnej części testowej zbioru model rozpoznaje poprawnie 93,8\% nagrań. Na samej płytce, na 1600
+z~tych nagrań wysłanych przez USB, trafność wyniosła 94,6\% i~w~99,8\% przypadków płytka wskazała tę samą
+klasę co komputer. Jedno rozpoznanie trwa 110\,ms przy rozpoznawaniu co 200\,ms. W~symulacji całej logiki
+gry właściwy kierunek uruchamia 87--94\% wypowiedzianych komend, zły kierunek około 1\%, a~opóźnienie
+wynosi około 0,4\,s. Słabym miejscem są inne słowa: \emph{off} zostało wzięte za \emph{up} w~jednej trzeciej nagrań.
+\end{abstract}
+
+\section{Cel i zakres}
+
+Na ekranie płytki działa gra Snake. Gracz mówi po angielsku kierunek, a~wąż skręca. Przycisk~A
+zaczyna grę, wstrzymuje ją i~wznawia po przegranej, przycisk~B zmienia prędkość węża. Rozpoznawanie
+słów odbywa się na płytce, bez połączenia z~siecią.
+
+Sprawozdanie obejmuje dane, cechy dźwięku, model, kwantyzację, uruchomienie na płytce i~pomiary.
+Pomiary miały odpowiedzieć na trzy pytania:
+\begin{enumerate}
+  \item czy model na płytce liczy to samo co na komputerze i~czy mieści się w~czasie,
+  \item jak często wypowiedziana komenda faktycznie skręca węża, a~nie tylko jak często pojedyncze
+        nagranie jest dobrze sklasyfikowane,
+  \item jak gra reaguje na słowa, które nie są komendami.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    blok/.style={draw=black!55, rounded corners=2pt, align=center, font=\footnotesize,
+                 text width=2.45cm, minimum height=1.55cm, inner sep=3pt},
+    >={Stealth[length=5pt]}, node distance=0.55cm]
+  \node[blok] (mik) {Mikrofon,\\16\,kHz};
+  \node[blok, right=of mik] (buf) {Bufor kołowy:\\ostatnia sekunda};
+  \node[blok, right=of buf] (cechy) {Co 0,2\,s: cechy log-mel $49\times40$};
+  \node[blok, right=of cechy] (siec) {Sieć splotowa INT8, 6~klas};
+  \node[blok, right=of siec] (gra) {Średnia z~3 wyników, próg: kierunek węża};
+  \draw[->] (mik) -- (buf);
+  \draw[->] (buf) -- (cechy);
+  \draw[->] (cechy) -- (siec);
+  \draw[->] (siec) -- (gra);
+\end{tikzpicture}
+\caption{Droga od dźwięku do ruchu węża. Wszystkie kroki wykonuje płytka.}
+\label{rys:schemat}
+\end{figure}
+
+\section{Sprzęt i oprogramowanie}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lL{12.4cm}@{}}
+\toprule
+Płytka & UNIHIKER K10: ESP32-S3, 8\,MB PSRAM, 16\,MB pamięci flash, mikrofony z~przetwornikiem ES7243E, ekran $240\times320$, trzy diody RGB \\
+Dźwięk & I2S, 16\,kHz, 16 bitów, stereo; używany jest jeden kanał \\
+Środowisko płytki & Arduino, pakiet \kod{UNIHIKER:esp32} 0.0.5 (arduino-esp32 2.0.14) \\
+Wnioskowanie & TensorFlow Lite Micro \cite{tflm} przez bibliotekę MicroTFLite 1.0.4 \cite{microtflite} \\
+Trening & Google Colab, TensorFlow z~Keras; notebook \kod{train\_kws\_k10.ipynb} \\
+Szkic & \kod{k10\_voice\_snake.ino} z~plikami \kod{audio\_features.h} i~\kod{model\_data.h}; program zajmuje 940\,KB \\
+\bottomrule
+\end{tabular}
+\caption{Użyty sprzęt i oprogramowanie.}
+\end{table}
+
+\section{Dane}
+
+\subsection{Zbiór Speech Commands}
+
+Model uczy się na zbiorze Google Speech Commands v2 \cite{speechcommands}: jednosekundowych nagraniach
+pojedynczych słów, 16\,kHz, zebranych od wielu osób na ich własnych mikrofonach. Notebook pobiera zbiór sam.
+Podział na trening, walidację i~test jest oficjalnym podziałem zbioru (pliki \kod{validation\_list.txt}
+i~\kod{testing\_list.txt}), w~którym nagrania jednej osoby trafiają zawsze do tej samej części.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+Część & up & down & left & right & inne słowo & cisza \\
+\midrule
+trening & 2948 & 3134 & 3037 & 3019 & 3034 & 3034 \\
+walidacja & 350 & 377 & 352 & 363 & 360 & 360 \\
+test & 425 & 406 & 412 & 396 & 409 & 409 \\
+\bottomrule
+\end{tabular}
+\caption{Liczba nagrań w~każdej części przed augmentacją.}
+\label{tab:dane}
+\end{table}
+
+\subsection{Klasy „inne słowo” i~„cisza”}
+
+Oprócz czterech komend model ma dwie klasy, dzięki którym nie musi zawsze wskazywać kierunku:
+\begin{itemize}
+  \item \textbf{inne słowo} (\kod{\_unknown\_}): losowe nagrania pozostałych 31 słów zbioru, tyle,
+        ile średnio przypada na jedną komendę;
+  \item \textbf{cisza} (\kod{\_silence\_}): wycinki sześciu plików z~szumem tła dołączonych do zbioru
+        (m.in.\ zmywanie naczyń, szum biały i~różowy), o~losowej głośności, a~co dziesiąty przykład to zupełna cisza.
+        Pierwsze 80\% każdego pliku z~szumem służy do treningu, reszta do walidacji i~testu.
+\end{itemize}
+
+\subsection{Augmentacja}
+
+Każde nagranie treningowe ma jedną dodatkową, zmienioną kopię: przesunięcie w~czasie do $\pm100$\,ms,
+głośność od 0,25 do 2~razy oraz, w~80\% przypadków, domieszka szumu tła. Zmiana głośności ma pomóc
+w~przejściu z~mikrofonów ze zbioru na mikrofon K10. Zbiór treningowy ma po tym 36\,412 przykładów,
+walidacyjny 2162, a~testowy 2457.
+
+\section{Cechy dźwięku}
+\label{sec:cechy}
+
+Sieć nie dostaje surowego dźwięku, tylko jego obraz w~skali mel (rys.~\ref{rys:widma}). Jedna sekunda
+dźwięku jest dzielona na okna Hanna po 30\,ms z~krokiem 20\,ms, co daje 49 okien. Dla każdego liczona jest
+transformata Fouriera (512 punktów), energia jest sumowana w~40 trójkątnych pasmach skali mel od 60 do
+7600\,Hz i~logarytmowana. Powstaje tablica $49\times40$, czyli 1960 liczb, normalizowana średnią
+i~odchyleniem standardowym policzonymi na zbiorze treningowym.
+
+Ten sam rachunek musi wykonać płytka. Robi to plik \kod{audio\_features.h}, napisany tak, żeby dawał te
+same liczby co funkcja \kod{features()} w~notebooku. Stałe (długość okna, liczba pasm, zakres
+częstotliwości) są zapisywane także w~\kod{model\_data.h}, a~szkic porównuje je przy kompilacji
+i~nie buduje się, jeśli się różnią.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.82\textwidth]{widma_slow}
+\caption{Cechy, które dostaje sieć, dla przykładowych nagrań testowych: cztery komendy, inne słowo
+i~przykład klasy „cisza” (tutaj głośny szum tła). Ciemniejszy kolor oznacza więcej energii.}
+\label{rys:widma}
+\end{figure}
+
+\section{Model i trening}
+
+Model to mała sieć splotowa w~rodzaju stosowanych do rozpoznawania słów na mikrokontrolerach
+\cite{helloedge}: trzy bloki złożone z~warstwy splotowej $3\times3$ (kolejno 8, 16 i~32 filtry, ReLU)
+i~zmniejszenia $2\times2$, potem warstwa Dropout (0,3), warstwa gęsta z~64 neuronami i~wyjście softmax
+z~6~klasami. Sieć ma 67\,782 wagi.
+
+Trening: Adam, krok $10^{-3}$, paczki po 128 przykładów, do 30 epok. Krok jest zmniejszany o~połowę,
+gdy strata na walidacji nie poprawia się przez 3 epoki, a~po 5 epokach bez poprawy trening się kończy
+i~przywracane są najlepsze wagi. W~zapisanym przebiegu trening trwał 16 epok, najlepsza była jedenasta
+(trafność na walidacji 0,927). Na części testowej model przed kwantyzacją osiągnął trafność 0,916.
+
+\section{Kwantyzacja i eksport}
+
+Model jest zamieniany na format TensorFlow Lite z~pełną kwantyzacją do liczb 8-bitowych \cite{jacob},
+łącznie z~wejściem i~wyjściem; zakresy wartości są dobierane na 500 przykładach treningowych.
+Przed zamianą warstwy gęste są zastępowane równoważnymi warstwami splotowymi (pierwsza ma jądro
+$6\times5$, czyli rozmiar mapy cech po ostatnim zmniejszeniu). Dzięki temu plik zawiera tylko operacje
+\kod{CONV\_2D}, \kod{MAX\_POOL\_2D} i~\kod{SOFTMAX}. Notebook sprawdza, że obie postaci modelu dają te same
+wyniki (różnica rzędu $10^{-8}$).
+
+Plik ma 75\,KB. Kwantyzacja nie pogorszyła wyniku: na części testowej notebooka model INT8 osiągnął 0,919
+wobec 0,916 przed kwantyzacją. Model wraz ze stałymi cech, średnią, odchyleniem i~nazwami klas trafia do
+pliku \kod{model\_data.h}.
+
+\section{Uruchomienie na K10}
+\label{sec:k10}
+
+\subsection{Szkic}
+
+Osobne zadanie, na innym rdzeniu procesora niż pętla główna, czyta dźwięk z~mikrofonu i~zapisuje go do bufora kołowego
+o~długości jednej sekundy. Pętla główna co 200\,ms kopiuje bufor, liczy cechy i~uruchamia model.
+O~ruchu węża decydują cztery proste reguły:
+\begin{itemize}
+  \item jeśli w~ostatniej sekundzie żadna próbka nie przekroczyła 700 (z~zakresu 32\,768), model nie jest
+        uruchamiany i~wynik liczy się jako cisza;
+  \item wyniki trzech ostatnich rozpoznań są uśredniane;
+  \item komenda jest przyjmowana, gdy średnia dla któregoś kierunku wynosi co najmniej 0,70;
+  \item po przyjętej komendzie następne są ignorowane przez 0,7\,s, żeby jedno słowo nie zadziałało dwa razy.
+\end{itemize}
+Pamięć robocza interpretera to 48\,KB w~pamięci wewnętrznej, z~czego model używa 22\,KB.
+
+Plansza ma $12\times14$ pól. Wąż robi krok co 0,7\,s (albo 0,45\,s po naciśnięciu przycisku~B) i~przechodzi
+przez ściany, bo komenda głosowa dociera z~opóźnieniem; przegrywa się tylko przez wejście na własny ogon.
+Pasek u~góry ekranu pokazuje ostatnie rozpoznane słowo, pewność modelu i~wynik, a~diody sygnalizują
+przyjętą komendę, zjedzenie pokarmu i~koniec gry.
+
+\subsection{Sprawdzenie modelu na płytce}
+
+Do pomiarów przygotowano wersję szkicu z~kilkoma komendami przez USB. Kod dźwięku, cech i~modelu jest
+w~niej ten sam, a~komputer może wysłać jednosekundowe nagranie (32\,000 bajtów) w~miejsce dźwięku
+z~mikrofonu i~odebrać surowe wyjścia modelu, policzone cechy i~czasy.
+
+\textbf{Cechy.} Dla 24 nagrań porównano cechy policzone przez płytkę z~cechami z~funkcji z~notebooka.
+Największa różnica wyniosła 0,0003, a~po kwantyzacji wszystkie 1960 liczb na wejściu modelu były
+w~każdym z~24 nagrań identyczne.
+
+\textbf{Trafność.} Przez płytkę przepuszczono 1600 nagrań testowych czterech komend (tab.~\ref{tab:plytka}).
+Pomiar przerwano przed końcem, żeby oddać płytkę do gry, dlatego brakuje 39 nagrań \emph{right}
+oraz klas „inne słowo” i~„cisza”.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Komenda & Liczba nagrań & K10 & Komputer \\
+\midrule
+up & 425 & 94,6\% & 94,8\% \\
+down & 406 & 91,9\% & 91,9\% \\
+left & 412 & 96,4\% & 96,6\% \\
+right & 357 & 95,8\% & 96,1\% \\
+\midrule
+razem & 1600 & 94,6\% & 94,8\% \\
+\bottomrule
+\end{tabular}
+\caption{Trafność modelu INT8 na płytce i~na komputerze, na tych samych nagraniach.}
+\label{tab:plytka}
+\end{table}
+
+Płytka i~komputer wskazały tę samą klasę w~1597 z~1600 nagrań. Surowe wyjścia były identyczne
+w~1493 nagraniach, w~pozostałych różniły się zaokrągleniami. Wyniki z~komputera można więc przenosić na płytkę.
+
+\subsection{Czas obliczeń}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Krok & Średnio & Zakres \\
+\midrule
+cechy log-mel z~jednej sekundy dźwięku & 37,3\,ms & 35,8--38,2\,ms \\
+model INT8 & 72,3\,ms & 71,7--72,7\,ms \\
+\midrule
+razem & 109,6\,ms & \\
+\bottomrule
+\end{tabular}
+\caption{Czas jednego rozpoznania na K10 (1600 pomiarów).}
+\label{tab:czas}
+\end{table}
+
+Rozpoznanie zajmuje nieco ponad połowę z~200\,ms między kolejnymi uruchomieniami, więc płytka nadąża.
+Biblioteka MicroTFLite nie zawiera procedur ESP-NN, które przyspieszyły część wizyjną, ale przy tak małej sieci nie są one potrzebne.
+
+\subsection{Mikrofon}
+
+Zmierzona częstotliwość próbkowania wyniosła 16\,045\,Hz (80\,640 próbek w~5,026\,s), czyli 0,3\% powyżej
+nominalnej. Oba kanały mikrofonu dają sygnał. W~spokojnym pokoju szum miał wartość skuteczną około 100,
+a~największa próbka w~sekundzie wynosiła 350--390, czyli poniżej progu ciszy 700. W~ciszy model nie jest
+więc w~ogóle uruchamiany.
+
+\subsection{Napotkane problemy}
+
+\begin{itemize}
+  \item \textbf{Miganie ekranu.} Szkic przed narysowaniem każdej klatki wywoływał \kod{canvasClear()}.
+        Biblioteka K10 wysyła wtedy na ekran pusty obraz od razu, na białym tle, więc przy każdym kroku
+        węża cały ekran błyskał na biało. Wywołanie usunięto, bo klatka i~tak jest zamalowywana w~całości,
+        a~tło startowe ustawiono na czarne.
+  \item \textbf{Brakujący plik w~repozytorium.} Plik \kod{audio\_features.h} był tylko w~dołączonym
+        archiwum zip, a~folder nie nazywał się tak jak szkic, więc szkic nie budował się prosto z~repozytorium.
+  \item \textbf{Odczyt wyjścia modelu.} Funkcja biblioteki MicroTFLite do odczytu wyniku sprawdza tylko
+        jeden wymiar, a~wyjście tego modelu ma kształt $1\times1\times1\times6$. Szkic czyta więc
+        wyjście bezpośrednio z~pamięci interpretera.
+\end{itemize}
+
+\section{Wyniki}
+
+\subsection{Trafność na nagraniach testowych}
+
+Model INT8 sprawdzono na komputerze na oficjalnym zestawie testowym Speech Commands v2: 1639 nagrań
+czterech komend (tych samych, których używa notebook) oraz 408 nagrań innych słów i~408 nagrań szumu
+przygotowanych przez autorów zbioru. Trafność wyniosła 93,8\% (2304 z~2455 nagrań, tab.~\ref{tab:pomylki}).
+Notebook na swojej części testowej, z~własnym losowaniem innych słów i~szumu, podaje 91,9\%.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Nagranie & up & down & left & right & inne & cisza & czułość \\
+\midrule
+up & \textbf{403} & 5 & 1 & 0 & 15 & 1 & 0,95 \\
+down & 0 & \textbf{373} & 5 & 2 & 25 & 1 & 0,92 \\
+left & 5 & 0 & \textbf{398} & 2 & 7 & 0 & 0,97 \\
+right & 2 & 0 & 5 & \textbf{381} & 8 & 0 & 0,96 \\
+inne słowo & 7 & 13 & 16 & 22 & \textbf{350} & 0 & 0,86 \\
+cisza & 8 & 1 & 0 & 0 & 0 & \textbf{399} & 0,98 \\
+\bottomrule
+\end{tabular}
+\caption{Macierz pomyłek modelu INT8 na oficjalnym zestawie testowym. Kolumny to odpowiedzi modelu;
+czułość to odsetek nagrań danej klasy rozpoznanych poprawnie.}
+\label{tab:pomylki}
+\end{table}
+
+Błędy komend są w~większości bezpieczne dla gry. Z~1639 nagrań komend 94,9\% rozpoznano poprawnie,
+3,4\% uznano za inne słowo (wąż nie reaguje), a~tylko 1,6\% za inny kierunek. Najsłabiej wypada
+\emph{down} (25 nagrań uznanych za inne słowo). Gorzej jest w~drugą stronę: 58 z~408 nagrań innych
+słów model wziął za komendę.
+
+\subsection{Symulacja gry}
+
+Trafność pojedynczych nagrań nie mówi jeszcze, jak zachowa się gra. Słowo trafia do modelu kilka razy,
+w~różnych miejscach przesuwającego się okna, a~o~ruchu decydują średnia, próg i~blokada. Logikę szkicu
+odtworzono więc na komputerze z~tym samym modelem INT8. Każde nagranie testowe wstawiono między
+1,5\,s a~2\,s szumu nagranego mikrofonem K10, a~rozpoznawanie uruchamiano co 200\,ms od losowego
+momentu. Liczy się pierwsza komenda, jaką wydałaby gra.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Komenda & Liczba nagrań & Właściwy kierunek & Zły kierunek & Brak reakcji & Opóźnienie (mediana) \\
+\midrule
+up & 425 & 93,2\% & 0,5\% & 6,4\% & 367\,ms \\
+down & 406 & 87,4\% & 1,5\% & 11,1\% & 423\,ms \\
+left & 412 & 93,9\% & 1,0\% & 5,1\% & 408\,ms \\
+right & 396 & 94,2\% & 0,8\% & 5,1\% & 399\,ms \\
+\bottomrule
+\end{tabular}
+\caption{Symulacja logiki gry na nagraniach testowych z~szumem mikrofonu K10 w~tle. Opóźnienie liczone
+jest od środka słowa do przyjęcia komendy.}
+\label{tab:symulacja}
+\end{table}
+
+Komenda działa więc w~87--94\% przypadków, a~jeśli nie działa, to prawie zawsze dlatego, że gra jej nie
+słyszy, a~nie dlatego, że skręca w~złą stronę. Opóźnienie około 0,4\,s uzasadnia wolny krok węża
+i~przechodzenie przez ściany.
+
+\subsection{Głośność mowy}
+
+Nagrania w~zbiorze są głośne. Żeby sprawdzić cichszą mowę, powtórzono symulację z~nagraniami ściszonymi
+do 25\% i~do 8\% amplitudy, przy tym samym szumie mikrofonu (tab.~\ref{tab:glosnosc}).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Komenda & Głośność ze zbioru & 25\% amplitudy & 8\% amplitudy \\
+\midrule
+up & 93,2\% & 93,9\% & 74,6\% \\
+down & 87,4\% & 83,3\% & 66,7\% \\
+left & 93,9\% & 89,1\% & 65,8\% \\
+right & 94,2\% & 87,4\% & 63,4\% \\
+\bottomrule
+\end{tabular}
+\caption{Odsetek komend, które uruchomiły właściwy kierunek, przy coraz cichszej mowie.}
+\label{tab:glosnosc}
+\end{table}
+
+Czterokrotne ściszenie kosztuje kilka punktów, a~przy dwunastokrotnym gra nie reaguje na co trzecią
+komendę. Liczba złych kierunków pozostaje przy tym poniżej 1\%.
+
+\subsection{Słowa, które nie są komendami}
+
+W~tej samej symulacji podano grze nagrania innych słów (rys.~\ref{rys:inne}).
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    xbar, bar width=7pt,
+    width=0.8\textwidth, height=4.8cm,
+    xmin=0, xmax=58, xtick={0,10,20,30,40}, clip=false,
+    xticklabel={\pgfmathprintnumber{\tick}\,\%},
+    xmajorgrids, grid style={black!12},
+    axis x line*=bottom, axis y line*=left,
+    axis line style={black!45}, tick style={draw=none},
+    symbolic y coords={cisza,on,inne,yes,stop,go,no,off}, ytick=data,
+    yticklabels={{szum tła}, {„on”}, {inne słowa}, {„yes”}, {„stop”}, {„go”}, {„no”}, {„off”}},
+    yticklabel style={font=\footnotesize}, xticklabel style={font=\footnotesize},
+    enlarge y limits=0.09,
+]
+\addplot[fill=seriaA, draw=none] coordinates
+  {(2.0,cisza) (3.3,on) (5.1,inne) (6.9,yes) (12.7,stop) (17.4,go) (18.8,no) (32.8,off)};
+\node[font=\footnotesize, anchor=west] at (axis cs:32.8,off) {32,8\,\%, prawie zawsze „up”};
+\node[font=\footnotesize, anchor=west] at (axis cs:18.8,no) {18,8\,\%, głównie „down”};
+\node[font=\footnotesize, anchor=west] at (axis cs:17.4,go) {17,4\,\%, głównie „down”};
+\node[font=\footnotesize, anchor=west] at (axis cs:12.7,stop) {12,7\,\%, głównie „up”};
+\node[font=\footnotesize, anchor=west] at (axis cs:6.9,yes) {6,9\,\%, głównie „left”};
+\node[font=\footnotesize, anchor=west] at (axis cs:5.1,inne) {5,1\,\%};
+\node[font=\footnotesize, anchor=west] at (axis cs:3.3,on) {3,3\,\%};
+\node[font=\footnotesize, anchor=west] at (axis cs:2.0,cisza) {2,0\,\%};
+\end{axis}
+\end{tikzpicture}
+\caption{Odsetek nagrań, po których gra przyjęłaby komendę, chociaż nie padł żaden kierunek (około 400
+nagrań na słupek; „inne słowa” to mieszany zestaw z~oficjalnego zestawu testowego).}
+\label{rys:inne}
+\end{figure}
+
+Słowa podobne brzmieniowo do komend działają jak komendy: \emph{off} uruchomiło ruch w~jednej trzeciej
+nagrań (w~131 ze 132 przypadków w~górę), \emph{no} i~\emph{go} w~niespełna jednej piątej (głównie w~dół).
+Te słowa były w~treningu w~klasie „inne słowo”, ale ta klasa miała tyle przykładów co jedna komenda,
+rozłożonych na 31 słów. Rozmowa w~tle może więc sterować wężem.
+
+\section{Wnioski}
+
+\begin{enumerate}
+  \item Rozpoznawanie czterech słów mieści się na płytce z~dużym zapasem: model ma 75\,KB, potrzebuje
+        22\,KB pamięci roboczej i~110\,ms na rozpoznanie, bez żadnego przyspieszenia sprzętowego.
+  \item Najważniejsza dla działania jest zgodność cech. Ten sam rachunek istnieje w~dwóch językach
+        (Python w~treningu, C++ na płytce) i~sprawdzono na samej płytce, że daje identyczne wejście modelu.
+  \item Trafność na pojedynczych nagraniach to za mało, żeby ocenić grę. Symulacja pełnej logiki pokazała
+        opóźnienie 0,4\,s, 5--11\% komend bez reakcji i~tylko około 1\% skrętów w~złą stronę.
+  \item Model lepiej rozpoznaje komendy, niż odrzuca resztę. Klasa „inne słowo” potrzebuje więcej
+        przykładów, zwłaszcza słów podobnych do komend.
+\end{enumerate}
+
+\paragraph{Ograniczenia.}
+Wszystkie liczby pochodzą z~nagrań ze zbioru, wysłanych do modelu z~pominięciem mikrofonu. Działanie
+z~prawdziwym głosem przed płytką sprawdzono tylko ręcznie: gra reagowała na komendy, ale nie zmierzono,
+jak często. Symulacja używa szumu mikrofonu K10, ale nie jego charakterystyki ani akustyki pokoju.
+Pomiar na płytce objął 1600 z~2455 nagrań, bez klas „inne słowo” i~„cisza”.
+
+\paragraph{Dalsze kroki.}
+Więcej przykładów klasy „inne słowo” w~treningu (w~notebooku ustawienie \kod{UNKNOWN\_RATIO}), kilkadziesiąt
+komend nagranych samą płytką jako dodatkowy sprawdzian i~do ustawienia czułości mikrofonu
+(\kod{MIC\_GAIN}, \kod{MIN\_PEAK}) oraz połączenie z~pozostałymi częściami projektu.
+
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{2pt}
+\bibitem{speechcommands} P. Warden, \emph{Speech Commands: A Dataset for Limited-Vocabulary Speech
+  Recognition}, arXiv:1804.03209, 2018. Zbiór v0.02 (CC BY 4.0):
+  \url{http://download.tensorflow.org/data/speech_commands_v0.02.tar.gz}, zestaw testowy:
+  \url{http://download.tensorflow.org/data/speech_commands_test_set_v0.02.tar.gz}.
+\bibitem{helloedge} Y. Zhang, N. Suda, L. Lai, V. Chandra,
+  \emph{Hello Edge: Keyword Spotting on Microcontrollers}, arXiv:1711.07128, 2017.
+\bibitem{tflm} R. David i~in., \emph{TensorFlow Lite Micro: Embedded Machine Learning on TinyML Systems},
+  MLSys 2021.
+\bibitem{jacob} B. Jacob i~in.,
+  \emph{Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference}, CVPR 2018.
+\bibitem{microtflite} J. O'Sullivan, \emph{MicroTFLite}, biblioteka Arduino,
+  \url{https://github.com/johnosbb/MicroTFLite}.
+\end{thebibliography}
+
+\end{document}

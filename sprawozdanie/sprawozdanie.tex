@@ -1,0 +1,526 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{polski}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+
+\graphicspath{{rys/}}
+\captionsetup{font=small,labelfont=bf}
+\setlist{itemsep=2pt,topsep=4pt}
+\emergencystretch=2em
+
+% kolory serii na wykresie (sprawdzone pod kątem rozróżnialności przy zaburzeniach widzenia barw)
+\definecolor{seriaA}{HTML}{2A78D6}
+\definecolor{seriaB}{HTML}{EB6834}
+
+\newcommand{\pp}{\,p.p.}
+\newcommand{\kod}[1]{\texttt{#1}}
+
+\title{Kamień--papier--nożyce na UNIHIKER K10\\[6pt]
+       \large Rozpoznawanie gestów dłoni w obrazie z kamery: część wizyjna projektu}
+\author{Jan Bassa \and Magdalena Dzik}   % TODO: dopisz nazwę przedmiotu i prowadzącego
+\date{listopad 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Celem było rozpoznawanie gestów gry w~kamień--papier--nożyce na płytce UNIHIKER K10 (ESP32-S3 z~kamerą)
+bez zbierania własnych zdjęć. Model MobileNetV2~0,35 o~wejściu $96\times96$, skwantyzowany do liczb
+8-bitowych, uczy się na mieszance sztucznych scen i~prawdziwych zdjęć z~publicznych zbiorów.
+Na zdjęciach osób, których model nie widział w~treningu, trafność wzrosła z~57,7\% do 92,2\% (zbiór HaGRID)
+i~z~58,9\% do 73,5\% (osobny zbiór zdjęć z~kamerki internetowej). Model rozpoznaje też brak dłoni
+w~kadrze: na około 90\% zdjęć bez dłoni odpowiada „brak dłoni” zamiast zgadywać gest.
+Czas jednej predykcji na płytce spadł z~7,2\,s do 0,26\,s po zbudowaniu biblioteki TensorFlow Lite Micro
+z~procedurami ESP-NN. Wyniki zmierzone na samej płytce zgadzają się z~wynikami na komputerze
+z~dokładnością do około jednego punktu procentowego.
+\end{abstract}
+
+\section{Cel i zakres}
+
+Płytka UNIHIKER K10 pokazuje na ekranie podgląd z~kamery i~rozpoznany gest. Przycisk~A rozpoczyna rundę
+gry przeciwko płytce (odliczanie 3\,s, potem odczyt gestu gracza i~losowy ruch płytki), przycisk~B zeruje wynik.
+Sprawozdanie dotyczy części wizyjnej: danych, modelu, kwantyzacji, uruchomienia na płytce i~pomiarów.
+
+Punktem wyjścia był model uczony wyłącznie na sztucznych scenach (dłonie wycięte z~zielonego tła i~wklejone
+na losowe tła). Na prawdziwych zdjęciach mylił się w~ponad 40\% przypadków, a~papier rozpoznawał
+w~mniej niż co trzecim zdjęciu. Przyjęto jedno ograniczenie: nie zbieramy własnych zdjęć dłoni, więc
+poprawa musi pochodzić z~publicznie dostępnych zbiorów.
+
+Kolejne kroki pracy:
+\begin{enumerate}
+  \item dodanie prawdziwych zdjęć ludzi pokazujących gesty do danych treningowych,
+  \item uczciwy pomiar na prawdziwych zdjęciach osób spoza treningu,
+  \item dodanie klasy „brak dłoni”,
+  \item pomiar czasu i~trafności na samej płytce oraz przyspieszenie obliczeń.
+\end{enumerate}
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[
+    blok/.style={draw=black!55, rounded corners=2pt, align=center, font=\footnotesize,
+                 text width=2.45cm, minimum height=1.55cm, inner sep=3pt},
+    >={Stealth[length=5pt]}, node distance=0.55cm]
+  \node[blok] (dane) {Publiczne zbiory:\\dłonie, zdjęcia ludzi, tła};
+  \node[blok, right=of dane] (pula) {Pula 40\,000 obrazów $96\times96$ (symulacja kamery K10)};
+  \node[blok, right=of pula] (tren) {Trening\\MobileNetV2\\0,35 (dwa etapy)};
+  \node[blok, right=of tren] (kwant) {Kwantyzacja\\do INT8};
+  \node[blok, right=of kwant] (k10) {K10: kamera, $96\times96$, TFLite Micro, gest};
+  \draw[->] (dane) -- (pula);
+  \draw[->] (pula) -- (tren);
+  \draw[->] (tren) -- (kwant);
+  \draw[->] (kwant) -- node[above, font=\scriptsize] {\kod{.h}} (k10);
+\end{tikzpicture}
+\caption{Droga od danych do modelu działającego na płytce.}
+\label{rys:schemat}
+\end{figure}
+
+\section{Sprzęt i oprogramowanie}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lL{12.6cm}@{}}
+\toprule
+Płytka & UNIHIKER K10: ESP32-S3, 8\,MB PSRAM, 16\,MB pamięci flash, kamera, ekran, USB \\
+Obraz z kamery & QVGA w~formacie RGB565; model dostaje środkowy kwadrat zmniejszony do $96\times96$ \\
+Środowisko płytki & Arduino, pakiet \kod{UNIHIKER:esp32} 0.0.5 (arduino-esp32 2.0.14) \\
+Wnioskowanie & TensorFlow Lite Micro (biblioteka \kod{tflm\_esp32} 2.0.0, zmodyfikowana, rozdz.~\ref{sec:k10}) \\
+Trening & Python 3.12, TensorFlow 2.21, Keras 3.15, OpenCV; notebook \kod{rps\_k10\_colab.ipynb} \\
+Komputer & trening końcowej wersji na procesorze (bez GPU): 53 minuty \\
+\bottomrule
+\end{tabular}
+\caption{Użyty sprzęt i oprogramowanie.}
+\end{table}
+
+\section{Dane}
+
+\subsection{Źródła}
+
+Wszystkie dane pochodzą z~publicznych zbiorów, które notebook sam pobiera (tab.~\ref{tab:zbiory}).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}L{4.6cm}L{6.6cm}L{3.9cm}@{}}
+\toprule
+Zbiór & Zawartość & Rola \\
+\midrule
+Rock-Paper-Scissors Images \cite{kaggle} & 2188 zdjęć dłoni na zielonym tle & dłonie do sztucznych scen \\
+\kod{rps} i \kod{rps-test-set} \cite{moroney} & 2892 dłonie renderowane komputerowo na białym tle, różne kolory skóry & dłonie do sztucznych scen \\
+HaGRID, próbka 30 tys. zdjęć \cite{hagrid} & ludzie pokazujący gesty w~swoich domach, z~zaznaczonymi ramkami dłoni & trening, walidacja i~sprawdzian (podział według osób) \\
+Rock-paper-scissors, Roboflow \cite{roboflow} & 1585 zdjęć z~kamerek internetowych, 2131 dłoni & wyłącznie sprawdzian \\
+Zdjęcia wnętrz \cite{wnetrza}, \kod{flower\_photos} \cite{kwiaty}, tła generowane & 950 zdjęć wnętrz (19 stylów po 50), zdjęcia roślin, gradienty i~plamy & tła sztucznych scen \\
+\bottomrule
+\end{tabular}
+\caption{Zbiory danych i ich rola.}
+\label{tab:zbiory}
+\end{table}
+
+\subsection{Sztuczne sceny}
+
+Dłoń jest wycinana z~jednolitego tła (zielonego albo białego). Krawędź wycięcia jest lekko zwężana,
+a~pod nią wpisywany jest kolor pobliskiej skóry, żeby po skalowaniu nie zostawała obwódka, po której model
+mógłby rozpoznawać „wklejoną” dłoń. Następnie dłoń trafia na losowe tło: dostaje losowe pochylenie, obrót,
+skalę (50--130\% boku kadru) i~położenie, światło częściowo dopasowane do tła, miękką krawędź, czasem cień
+lub rozmycie od ruchu. W~tle pojawiają się niekiedy plamy w~kolorze skóry, żeby model patrzył na kształt,
+a~nie na kolor.
+
+\subsection{Prawdziwe zdjęcia}
+
+Z~próbki HaGRID wybrano gesty pasujące do gry: pięść jako kamień, otwartą dłoń (\kod{palm}, \kod{stop},
+\kod{stop\_inverted}) jako papier oraz „V” i~dwa palce (\kod{peace}, \kod{peace\_inverted}, \kod{two\_up},
+\kod{two\_up\_inverted}) jako nożyce. Z~każdego zdjęcia zapamiętywany jest kwadratowy wycinek o~boku
+2,3~raza większym od ramki dłoni. Przy tworzeniu obrazu treningowego dłoń zajmuje losowo od 43\% do 100\%
+boku kadru, jest przesuwana, odbijana i~obracana. Na zdjęciach ludzie trzymają dłoń pionowo, a~w~grze
+często poziomo, dlatego połowa kadrów jest dodatkowo obracana o~$90^\circ$ lub $180^\circ$.
+
+Zdjęcia są dzielone \emph{według osób}: 70\% osób trafia do treningu, 10\% do walidacji, a~20\% wyłącznie
+do sprawdzianu (tab.~\ref{tab:hagrid}). Dzięki temu sprawdzian mierzy działanie na ludziach, pokojach
+i~oświetleniu, których model nigdy nie widział.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Część & papier & kamień & nożyce & bez dłoni \\
+\midrule
+trening (70\% osób) & 3612 & 1093 & 4867 & 5626 \\
+walidacja (10\% osób) & 574 & 164 & 795 & 974 \\
+sprawdzian (20\% osób) & 1084 & 299 & 737 & 1672 \\
+\bottomrule
+\end{tabular}
+\caption{Liczba wycinków z~HaGRID w~każdej części. Kolumna „bez dłoni” to wycinki opisane
+w~rozdz.~\ref{sec:brak}.}
+\label{tab:hagrid}
+\end{table}
+
+\subsection{Klasa „brak dłoni”}
+\label{sec:brak}
+
+Model z~trzema klasami zawsze wskazuje jakiś gest, także wtedy, gdy przed kamerą nikogo nie ma.
+Czwarta klasa (\kod{none}) powstaje bez nowych zdjęć: z~każdego zdjęcia HaGRID wycinany jest dodatkowo
+kwadrat, który omija z~zapasem wszystkie zaznaczone dłonie. Zostaje na nim twarz, ubranie albo fragment
+pokoju, czyli to, co kamera widzi, gdy gracz nie pokazuje dłoni. Co drugi taki wycinek ma skalę wycinka
+dłoni, pozostałe są do 2,5~raza szersze. Wycinki bez dłoni przechodzą dokładnie tę samą drogę co wycinki
+z~dłonią, żeby modelu nie zdradzało nic poza samą dłonią. Sztuczne przykłady tej klasy to same tła,
+częściej z~plamami w~kolorze skóry.
+
+Pierwsza wersja miała wadę: twarze występowały prawie wyłącznie w~przykładach „bez dłoni”, więc model
+uznawał pięść pokazaną na tle twarzy za brak dłoni (rys.~\ref{rys:piesc}). Poprawka polega na tym, że 40\%
+wklejanych dłoni trafia na prawdziwy kadr bez dłoni zamiast na zwykłe tło. Wpływ poprawki pokazuje
+tab.~\ref{tab:none}.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{piesc_na_tle_twarzy}
+\caption{Zdjęcia kamienia ze zbioru z~kamerki, które pierwsza wersja modelu z~klasą „brak dłoni”
+uznała za kadr bez dłoni.}
+\label{rys:piesc}
+\end{figure}
+
+\subsection{Symulacja kamery K10 i pula obrazów}
+
+Każdy obraz, sztuczny i~prawdziwy, przechodzi przez tę samą symulację kamery: losowy balans bieli,
+ekspozycja, krzywa gamma, kontrast, czasem niższe nasycenie, winietowanie, poruszenie, rozmycie optyki
+i~szum. Na koniec obraz $240\times240$ jest zmniejszany do $96\times96$ przez uśrednianie bloków
+i~sprowadzany do kolorów RGB565, tak jak robi to szkic na płytce.
+
+Wszystkie obrazy treningowe powstają raz, przed treningiem: 40\,000 obrazów (po 10\,000 na klasę),
+z~czego połowa to prawdziwe zdjęcia, a~połowa sztuczne sceny, oraz 3000 obrazów walidacyjnych z~dłoni
+i~osób nieużytych w~treningu. Przykłady pokazuje rys.~\ref{rys:pula}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.8\textwidth]{pula_treningowa}
+\caption{Przykłady z~puli treningowej. Dwa górne rzędy to sztuczne sceny, dwa dolne to prawdziwe zdjęcia;
+wszystkie po przejściu przez symulację kamery K10.}
+\label{rys:pula}
+\end{figure}
+
+\section{Model i trening}
+
+Model to MobileNetV2 \cite{mobilenetv2} o~współczynniku szerokości $\alpha=0{,}35$ z~wagami ImageNet
+i~wejściem $96\times96\times3$. Po sieci bazowej następuje uśrednienie przestrzenne, warstwa Dropout (0,3)
+i~warstwa gęsta z~funkcją softmax (4~wyjścia: \kod{paper}, \kod{rock}, \kod{scissors}, \kod{none}).
+
+Trening ma dwa etapy. W~pierwszym uczona jest tylko ostatnia warstwa (Adam, krok $10^{-3}$, do 12 epok).
+W~drugim odmrażane jest ostatnich 40 warstw sieci bazowej z~wyjątkiem warstw normalizacji
+(Adam, krok $10^{-4}$, do 30 epok). Oba etapy kończy wczesne zatrzymanie: jeśli strata na walidacji nie
+poprawia się przez 4 epoki, przywracane są najlepsze wagi. Paczka ma 32 obrazy, a~każda dostaje jeszcze
+drobne losowe zmiany (odbicie, mały obrót, powiększenie, przesunięcie).
+
+W~końcowym przebiegu pierwszy etap trwał 9 epok, drugi 19 (najlepsza była piętnasta, trafność na
+walidacji 0,815). Sam trening zajął 43 minuty na procesorze.
+
+\section{Kwantyzacja i eksport}
+
+Model jest zamieniany na format TensorFlow Lite z~pełną kwantyzacją do liczb 8-bitowych \cite{jacob},
+łącznie z~wejściem i~wyjściem. Zakresy wartości są dobierane na 300 losowych obrazach z~puli treningowej.
+Plik ma 632\,KB i~zawiera tylko operacje \kod{CONV\_2D}, \kod{DEPTHWISE\_CONV\_2D}, \kod{ADD}, \kod{MUL},
+\kod{MEAN}, \kod{FULLY\_CONNECTED} i~\kod{SOFTMAX}.
+
+Kwantyzacja kosztuje: trafność na walidacji spadła z~0,815 do 0,659. Większość tej straty odzyskuje tani
+zabieg. Obrazy treningowe są przepuszczane przez \emph{skwantyzowaną} sieć bez ostatniej warstwy,
+na otrzymanych cechach doucza się samą ostatnią warstwę, po czym model jest kwantyzowany ponownie.
+Trafność na walidacji wzrosła po tym do 0,759, a~rozmiar modelu się nie zmienił. Liczba obrazów użytych do
+dobrania zakresów (od 100 do 2000) nie miała wpływu na wynik.
+
+Gotowy model jest zapisywany jako tablica bajtów w~pliku \kod{model\_data.h}, który szkic dołącza
+przy kompilacji.
+
+\section{Uruchomienie na K10}
+\label{sec:k10}
+
+\subsection{Szkic}
+
+Szkic \kod{k10\_rps.ino} pobiera klatkę z~kamery, wycina środkowy kwadrat $240\times240$, zmniejsza go
+do $96\times96$ przez uśrednianie bloków i~podaje modelowi. Wnioskowanie działa w~osobnym zadaniu
+na osobnym rdzeniu procesora, więc podgląd na ekranie pozostaje płynny. Pamięć robocza interpretera
+(512\,KB, z~czego używane jest 318\,KB) leży w~PSRAM. Wyniki kolejnych klatek są wygładzane, a~gdy
+najlepsza klasa ma mniej niż 50\%, ekran pokazuje „?”. Klasa \kod{none} jest pokazywana jako „BRAK REKI”.
+
+\subsection{Czas predykcji}
+
+Pierwszy pomiar na płytce pokazał, że jedna predykcja trwa ponad 7 sekund. Biblioteka \kod{tflm\_esp32}
+2.0.0 z~Menedżera bibliotek Arduino jest gotowym, skompilowanym archiwum z~jądrami referencyjnymi,
+bez przyspieszenia dla ESP32-S3. Przy takim czasie wynik rundy mógł pochodzić z~klatki sprzed pokazania dłoni.
+
+Bibliotekę zbudowano ze źródeł. Jądra operacji \kod{CONV\_2D} i~\kod{DEPTHWISE\_CONV\_2D}, które zajmowały
+prawie cały czas obliczeń, zastąpiono wersjami korzystającymi z~procedur ESP-NN firmy Espressif
+\cite{espnn}, napisanych w~asemblerze dla ESP32-S3. Szkic pozostał bez zmian (tab.~\ref{tab:czas}).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Biblioteka & Czas jednej predykcji (mediana) \\
+\midrule
+\kod{tflm\_esp32} 2.0.0 z~Menedżera bibliotek & 7202\,ms \\
+\kod{tflm\_esp32} 2.0.0 zbudowana ze źródeł z~jądrami ESP-NN & 252\,ms \\
+\bottomrule
+\end{tabular}
+\caption{Czas wnioskowania na K10 dla tego samego modelu (v2, 3~klasy) i~szkicu: przyspieszenie około
+29~razy. Wersja końcowa z~czterema klasami liczy się 262\,ms.}
+\label{tab:czas}
+\end{table}
+
+\subsection{Sprawdzenie modelu na płytce}
+
+Żeby zmierzyć trafność modelu działającego na płytce, a~nie tylko na komputerze, przygotowano
+wersję szkicu z~prostym protokołem przez USB: komputer wysyła obraz $96\times96\times3$ (27\,648 bajtów),
+płytka liczy predykcję i~odsyła surowe wyjścia modelu oraz czas. W~ten sposób do płytki wysłano 1503 zdjęcia
+testowe (po 200 na klasę z~każdego zbioru, w~zbiorze z~kamerki wszystkie 103 kadry bez dłoni).
+Wyniki zestawia tab.~\ref{tab:plytka}.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Zbiór & Liczba zdjęć & K10 & Komputer \\
+\midrule
+HaGRID, dłonie osób spoza treningu & 600 & 93,7\% & 93,0\% \\
+Kamerka, dłonie & 600 & 75,8\% & 76,8\% \\
+HaGRID, kadry bez dłoni & 200 & 90,5\% & 89,5\% \\
+Kamerka, kadry bez dłoni & 103 & 88,3\% & 88,3\% \\
+\bottomrule
+\end{tabular}
+\caption{Trafność końcowego modelu na płytce i~na komputerze, na tych samych zdjęciach. Próba ma równą
+liczbę zdjęć każdej klasy, dlatego liczby różnią się nieco od tab.~\ref{tab:wyniki}.}
+\label{tab:plytka}
+\end{table}
+
+Z~oryginalną biblioteką wyjścia modelu na płytce były identyczne co do bitu z~jądrami referencyjnymi
+TensorFlow Lite na komputerze (150 z~150 zdjęć). Z~jądrami ESP-NN wyjścia różnią się zaokrągleniami:
+klasa jest ta sama na około 97\% zdjęć, a~trafność pozostaje taka sama w~granicach błędu próby.
+Wyniki z~komputera można więc przenosić na płytkę.
+
+Działanie z~prawdziwą dłonią przed kamerą sprawdzono ręcznie. Ta ocena jest jakościowa: liczbowego
+pomiaru na obrazie z~kamery K10 nie wykonano.
+
+\subsection{Napotkane problemy}
+
+\begin{itemize}
+  \item \textbf{Brak przyspieszenia w~bibliotece.} Opisany wyżej; bez pomiaru czasu na płytce
+        problem wyglądałby jak słaba trafność modelu.
+  \item \textbf{Blokada odbioru przez USB.} Jeśli bajt dotrze do płytki przed wywołaniem \kod{Serial.begin()},
+        sterownik USB w~arduino-esp32 2.0.14 przestaje odbierać dane. Pomaga opróżnienie
+        kolejki sprzętowej zaraz po starcie.
+  \item \textbf{Komunikaty szkicu.} \kod{Serial} trafia na port USB dopiero po włączeniu opcji
+        \emph{USB CDC On Boot}.
+\end{itemize}
+
+\section{Wyniki}
+
+\subsection{Sprawdziany}
+
+Wszystkie liczby dotyczą modelu INT8, czyli dokładnie tego, który trafia na płytkę, i~prawdziwych zdjęć,
+których model nie widział w~treningu:
+\begin{itemize}
+  \item \textbf{HaGRID}: 2120 zdjęć dłoni osób spoza treningu,
+  \item \textbf{kamerka}: 2131 zdjęć dłoni z~osobnego zbioru zdjęć z~kamerek internetowych, innego źródła
+        niż dane treningowe,
+  \item \textbf{bez dłoni}: 1672 wycinki zdjęć HaGRID osób spoza treningu i~103 wycinki zdjęć z~kamerki,
+        na których nie ma dłoni.
+\end{itemize}
+W~sprawdzianach z~dłońmi odpowiedź „brak dłoni” liczy się jako błąd. Przykłady pokazuje rys.~\ref{rys:klasy}.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\textwidth]{przyklady_klas}
+\caption{Zdjęcia testowe w~postaci, w~jakiej dostaje je model. Rzędy od góry: papier, kamień, nożyce,
+brak dłoni. Pierwsze pięć kolumn pochodzi z~HaGRID (w~ostatnim rzędzie siedem), pozostałe ze zbioru z~kamerki.}
+\label{rys:klasy}
+\end{figure}
+
+\subsection{Porównanie wersji}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}L{7.2cm}R{1.5cm}R{1.5cm}R{1.5cm}R{1.5cm}@{}}
+\toprule
+ & \multicolumn{2}{c}{Zdjęcia dłoni} & \multicolumn{2}{c}{Kadry bez dłoni} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Wersja modelu & HaGRID & kamerka & HaGRID & kamerka \\
+\midrule
+v1: same sztuczne sceny, 3 klasy & 57,7\% & 58,9\% & -- & -- \\
+Klasa „brak dłoni” z~samych teł, 4 klasy & 29,1\% & 56,5\% & 88,9\% & 95,1\% \\
+v2: z~prawdziwymi zdjęciami, 3 klasy & 92,8\% & 76,3\% & -- & -- \\
+\textbf{v3: z~klasą „brak dłoni” z~prawdziwych kadrów} & \textbf{92,2\%} & \textbf{73,5\%} & \textbf{90,7\%} & \textbf{88,3\%} \\
+\bottomrule
+\end{tabular}
+\caption{Modele INT8 na prawdziwych zdjęciach spoza treningu. Dla zdjęć dłoni podano trafność
+rozpoznania gestu, dla kadrów bez dłoni odsetek odpowiedzi „brak dłoni”. Wersja v3 jest wersją końcową,
+działającą na płytce.}
+\label{tab:wyniki}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar, bar width=11pt,
+    width=0.86\textwidth, height=6.4cm,
+    ymin=0, ymax=106, ytick={0,20,40,60,80,100},
+    yticklabel={\pgfmathprintnumber{\tick}\,\%},
+    ymajorgrids, grid style={black!12},
+    axis x line*=bottom, axis y line*=left,
+    axis line style={black!45}, tick style={draw=none},
+    symbolic x coords={v1,tla,v2,v3}, xtick=data,
+    xticklabels={{v1: same\\sztuczne sceny}, {„brak dłoni”\\z~samych teł}, {v2: prawdziwe\\zdjęcia}, {v3: wersja\\końcowa}},
+    xticklabel style={align=center, font=\footnotesize},
+    yticklabel style={font=\footnotesize},
+    enlarge x limits=0.17,
+    legend style={draw=none, fill=none, at={(0.01,1.0)}, anchor=north west, font=\footnotesize},
+    legend cell align=left, area legend,
+]
+\addplot[fill=seriaA, draw=none] coordinates {(v1,57.7) (tla,29.1) (v2,92.8) (v3,92.2)};
+\addplot[fill=seriaB, draw=none] coordinates {(v1,58.9) (tla,56.5) (v2,76.3) (v3,73.5)};
+\legend{HaGRID (osoby spoza treningu), zdjęcia z kamerki (inny zbiór)}
+% wartości tylko dla wersji wyjściowej i końcowej; pozostałe są w tabeli
+\node[font=\footnotesize, anchor=south, xshift=-10pt] at (axis cs:v1,57.7) {57,7};
+\node[font=\footnotesize, anchor=south, xshift=10pt]  at (axis cs:v1,58.9) {58,9};
+\node[font=\footnotesize, anchor=south, xshift=-6.5pt] at (axis cs:v3,92.2) {92,2};
+\node[font=\footnotesize, anchor=south, xshift=10pt]  at (axis cs:v3,73.5) {73,5};
+\end{axis}
+\end{tikzpicture}
+\caption{Trafność rozpoznawania gestu na prawdziwych zdjęciach dłoni dla kolejnych wersji modelu
+(dane z~tab.~\ref{tab:wyniki}).}
+\label{rys:wykres}
+\end{figure}
+
+Najwięcej dało dodanie prawdziwych zdjęć: trafność na HaGRID wzrosła o~35\pp, a~na zbiorze z~kamerki
+o~17\pp{} Wersja z~klasą „brak dłoni” zbudowaną wyłącznie z~teł bez wklejonej dłoni pokazuje, dlaczego
+te przykłady też muszą być prawdziwe: taki model odpowiadał „brak dłoni” na 47,5\% zdjęć dłoni z~HaGRID,
+prawdopodobnie dlatego, że prawdziwe zdjęcie bardziej przypominało mu tło niż wklejoną dłoń.
+
+\subsection{Wersja końcowa}
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}lrrrrr@{\qquad}rrrrr@{}}
+\toprule
+ & \multicolumn{5}{c}{HaGRID} & \multicolumn{5}{c}{kamerka} \\
+\cmidrule(r){2-6}\cmidrule(l){7-11}
+Prawdziwy gest & pap. & kam. & noż. & brak & czułość & pap. & kam. & noż. & brak & czułość \\
+\midrule
+papier & \textbf{984} & 16 & 77 & 7 & 0,91 & \textbf{543} & 118 & 192 & 11 & 0,63 \\
+kamień & 8 & \textbf{287} & 1 & 3 & 0,96 & 59 & \textbf{638} & 78 & 37 & 0,79 \\
+nożyce & 41 & 4 & \textbf{684} & 8 & 0,93 & 44 & 23 & \textbf{385} & 3 & 0,85 \\
+\bottomrule
+\end{tabular}
+\caption{Macierze pomyłek wersji końcowej (INT8). Kolumny to odpowiedzi modelu; czułość to odsetek
+zdjęć danego gestu rozpoznanych poprawnie.}
+\label{tab:pomylki}
+\end{table}
+
+Najsłabszym miejscem jest papier na zdjęciach z~kamerki (czułość 0,63): jest mylony z~nożycami
+(192 zdjęcia) i~z~kamieniem (118). Kamień bywa jeszcze brany za brak dłoni (37 z~812 zdjęć).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{@{}L{8.2cm}R{3.0cm}R{3.0cm}@{}}
+\toprule
+ & Trafność na dłoniach z~kamerki & Dłonie uznane za „brak dłoni” \\
+\midrule
+Bez klasy „brak dłoni” (v2) & 76,3\% & -- \\
+Pierwsza wersja klasy „brak dłoni” & 70,9\% & 4,1\% \\
+Po poprawce: dłonie wklejane na prawdziwe kadry bez dłoni (v3) & 73,5\% & 2,4\% \\
+\bottomrule
+\end{tabular}
+\caption{Koszt klasy „brak dłoni” na zbiorze z~kamerki i~wpływ poprawki z~rozdz.~\ref{sec:brak}.}
+\label{tab:none}
+\end{table}
+
+Klasa „brak dłoni” kosztuje więc około 3\pp{} trafności na zbiorze z~kamerki. W~zamian model bez tej klasy
+(v2) pokazywał gest z~pewnością co najmniej 50\% na 65\% kadrów bez dłoni z~HaGRID i~na 49\% kadrów z~kamerki,
+a~wersja końcowa odpowiada na nich „brak dłoni” w~około 90\% przypadków. Próba zmniejszenia tego kosztu
+przez przesunięcie progu klasy „brak dłoni” po treningu się nie opłaca: każde 0,2--0,5\pp{} trafności na
+dłoniach kosztowało 2--8\pp{} rozpoznawania kadrów bez dłoni.
+
+Model przed kwantyzacją osiągał na tych samych sprawdzianach 93,5\% i~74,3\% na dłoniach oraz 96,1\%
+i~93,2\% na kadrach bez dłoni. Kwantyzacja najwięcej kosztuje więc w~rozpoznawaniu braku dłoni.
+
+\subsection{Co jeszcze sprawdzono}
+
+Każdy wariant trenowano raz, więc różnice rzędu 1--2\pp{} mieszczą się w~szumie.
+\begin{itemize}
+  \item Obracanie prawdziwych zdjęć o~$90^\circ$ i~$180^\circ$ oraz dopuszczenie dłoni wypełniającej kadr
+        podniosło wynik na zbiorze z~kamerki o~około 7\pp; wcześniej model mylił się głównie na dłoniach
+        ułożonych poziomo.
+  \item Trening wyłącznie na prawdziwych zdjęciach dał lepszy wynik na HaGRID, ale o~około 4\pp{} gorszy
+        na zbiorze z~kamerki, dlatego zostawiono mieszankę pół na pół ze sztucznymi scenami.
+\end{itemize}
+
+\section{Wnioski}
+
+\begin{enumerate}
+  \item Model uczony wyłącznie na sztucznych scenach nie przenosił się na prawdziwy obraz. Publiczny zbiór
+        prawdziwych zdjęć z~zaznaczonymi dłońmi wystarczył, żeby podnieść trafność z~58\% do ponad 90\% na
+        nieznanych osobach, bez robienia ani jednego własnego zdjęcia.
+  \item Wynik na sztucznej walidacji jest mylący. Dopiero sprawdzian na prawdziwych zdjęciach osób spoza
+        treningu i~na zbiorze z~innego źródła pokazał, co działa.
+  \item Przykłady klasy „brak dłoni” muszą pochodzić z~tego samego rodzaju obrazów co przykłady z~dłonią.
+        Inaczej model uczy się rozróżniać rodzaj obrazu albo obecność twarzy, a~nie obecność dłoni.
+  \item Na mikrokontrolerze trzeba mierzyć na samym urządzeniu. Pomiar czasu wykrył blisko 30-krotne spowolnienie
+        wynikające z~biblioteki, a~pomiar trafności potwierdził, że model na płytce zachowuje się jak na komputerze.
+\end{enumerate}
+
+\paragraph{Ograniczenia.}
+Zbiór z~kamerki posłużył do wyboru dwóch zmian (obroty zdjęć i~wklejanie dłoni na kadry bez dłoni),
+więc nie jest już w~pełni niezależnym sprawdzianem. Trafność na obrazie z~kamery samej płytki oceniono tylko
+jakościowo. Papier pokazywany bokiem pozostaje najtrudniejszym gestem.
+
+\paragraph{Dalsze kroki.}
+Trening z~większą pulą (domyślnie 60\,000 obrazów) na karcie graficznej, kilkadziesiąt zdjęć wykonanych
+samą płytką jako dodatkowy sprawdzian (notebook ma na to ustawienie \kod{K10\_TEST\_DIR}) oraz
+pozostałe części projektu: dźwięk i~zewnętrzne API.
+
+\begin{thebibliography}{9}\small
+\setlength{\itemsep}{2pt}
+\bibitem{mobilenetv2} M. Sandler, A. Howard, M. Zhu, A. Zhmoginov, L.-C. Chen,
+  \emph{MobileNetV2: Inverted Residuals and Linear Bottlenecks}, CVPR 2018.
+\bibitem{jacob} B. Jacob i~in.,
+  \emph{Quantization and Training of Neural Networks for Efficient Integer-Arithmetic-Only Inference}, CVPR 2018.
+\bibitem{hagrid} A. Kapitanov i~in., \emph{HaGRID -- HAnd Gesture Recognition Image Dataset}, WACV 2024.
+  Użyto próbki 30 tys. zdjęć: \url{https://huggingface.co/datasets/cj-mills/hagrid-sample-30k-384p}
+  (CC BY-SA 4.0).
+\bibitem{kaggle} J. de la Bruère-Terreault, \emph{Rock-Paper-Scissors Images},
+  \url{https://www.kaggle.com/datasets/drgfreeman/rockpaperscissors}.
+\bibitem{moroney} L. Moroney, \emph{Rock Paper Scissors Dataset} (CC BY 2.0),
+  \url{https://storage.googleapis.com/download.tensorflow.org/data/rps.zip}.
+\bibitem{roboflow} \emph{Rock-paper-scissors}, zbiór z~Roboflow Universe (CC BY 4.0), kopia:
+  \url{https://huggingface.co/datasets/Xuban/rock-paper-scissors-roboflow}.
+\bibitem{wnetrza} \emph{Interior Design Styles}, zbiór z~serwisu Kaggle,
+  \url{https://www.kaggle.com/datasets/stepanyarullin/interior-design-styles}.
+\bibitem{kwiaty} \emph{flower\_photos}, zbiór przykładowy TensorFlow,
+  \url{https://storage.googleapis.com/download.tensorflow.org/example_images/flower_photos.tgz}.
+\bibitem{espnn} Espressif Systems, \emph{ESP-NN} i~\emph{esp-tflite-micro},
+  \url{https://github.com/espressif/esp-nn}, \url{https://github.com/espressif/esp-tflite-micro}.
+\end{thebibliography}
+
+\end{document}
